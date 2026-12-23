@@ -1,0 +1,7 @@
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#1b0f2e;overflow:hidden;font-family:Verdana,Geneva,sans-serif}
+#stage{position:relative;width:100vw;height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 50% 30%,#3b1d5e,#150a26 70%)}
+canvas{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;box-shadow:0 18px 60px rgba(0,0,0,.55)}
+#touch{position:absolute;inset:auto 12px 12px 12px;display:none;justify-content:space-between;pointer-events:none}
+#touch button{pointer-events:auto;border:2px solid #fff8;border-radius:16px;background:#0007;color:#fff;font-weight:900;padding:16px 20px}
+@media(pointer:coarse){#touch{display:flex}}

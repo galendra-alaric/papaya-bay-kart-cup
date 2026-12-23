@@ -1,8 +1,8 @@
 # Papaya Bay Kart Cup 🏁🌅
 
-[![make.fun bounty](https://img.shields.io/badge/make.fun-bounty_entry-ff8c42?style=for-the-badge)](https://make.fun)
-[![Play in browser](https://img.shields.io/badge/play-in_your_browser-4cc9f0?style=for-the-badge)](#how-to-play)
-[![License: MIT](https://img.shields.io/badge/license-MIT-8affc1?style=for-the-badge)](LICENSE)
+[![make.fun · best-kart-racer-game-20261222-1600](https://make.fun/badge/best-kart-racer-game-20261222-1600.svg)](https://make.fun/bounty/best-kart-racer-game-20261222-1600?utm_source=github&utm_medium=readme&utm_campaign=best-kart-racer-game-20261222-1600)
+[![rank](https://make.fun/badge/best-kart-racer-game-20261222-1600/galendra-alaric/papaya-bay-kart-cup/rank.svg)](https://make.fun/bounty/best-kart-racer-game-20261222-1600/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-kart-racer-game-20261222-1600)
+[![reward](https://make.fun/badge/best-kart-racer-game-20261222-1600/galendra-alaric/papaya-bay-kart-cup/reward.svg)](https://make.fun/bounty/best-kart-racer-game-20261222-1600?utm_source=github&utm_medium=readme&utm_campaign=best-kart-racer-game-20261222-1600)
 
 A sunset kart racer in a single web page. Eight racers, three laps around
 Papaya Bay, and a crate of tropical tricks: chili boosts, mango peels,

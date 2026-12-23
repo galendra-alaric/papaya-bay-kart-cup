@@ -1,190 +1,227 @@
-// Race HUD: lap counter, position, held item, speed, minimap and
-// the live standings tower — everything readable at a glance.
-import { ITEMS } from './items.js';
+// Heads-up display, title screen and results — everything the player
+// reads at a glance: position, lap, held item, standings, minimap, speed.
 
-const W = 1280, H = 720;
-function panel(ctx, x, y, w, h) {
-  ctx.fillStyle = 'rgba(26,12,46,0.72)';
-  ctx.beginPath(); ctx.roundRect(x, y, w, h, 16); ctx.fill();
-  ctx.strokeStyle = 'rgba(255,220,160,0.55)'; ctx.lineWidth = 2; ctx.stroke();
+import { TOTAL_LAPS } from "./track.js";
+import { drawKart } from "./sprites.js";
+
+export const ordinal = (n) => n + (["th", "st", "nd", "rd"][((n % 100) > 10 && (n % 100) < 14) ? 0 : Math.min(n % 10, 4)] || "th");
+
+export function formatTime(t) {
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
+  return `${m}:${s.toFixed(2).padStart(5, "0")}`;
 }
-const fmtTime = t => {
-  const m = Math.floor(t / 60), s = t - m * 60;
-  return `${m}:${s.toFixed(2).padStart(5, '0')}`;
-};
 
-export function drawHud(ctx, st) {
-  const p = st.player;
-  ctx.textBaseline = 'middle';
-  // lap + position, top left
-  panel(ctx, 22, 20, 252, 104);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#ffd98a'; ctx.font = '800 19px Verdana';
-  ctx.fillText('LAP', 42, 48);
-  ctx.fillStyle = '#ffffff'; ctx.font = '900 52px Verdana';
-  ctx.fillText(`${Math.min(p.lap, 3)}/3`, 104, 52);
-  ctx.fillStyle = '#ffd98a'; ctx.font = '800 19px Verdana';
-  ctx.fillText('POS', 42, 98);
-  ctx.fillStyle = '#7dffcb'; ctx.font = '900 40px Verdana';
-  ctx.fillText(`${st.place}/8`, 104, 100);
-  ctx.fillStyle = '#fff3d6'; ctx.font = '700 17px Verdana';
-  ctx.fillText(fmtTime(st.raceTime), 188, 100);
-  // held item, top right
-  panel(ctx, W - 196, 20, 174, 104);
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ffd98a'; ctx.font = '800 16px Verdana';
-  ctx.fillText('ITEM · SPACE', W - 109, 42);
-  if (st.roulette > 0) {
-    const icons = Object.values(ITEMS).map(i => i.icon);
-    ctx.font = '52px serif';
-    ctx.fillText(icons[Math.floor(st.time * 14) % icons.length], W - 109, 86);
-  } else if (p.item) {
-    ctx.font = '48px serif';
-    ctx.fillText(ITEMS[p.item].icon, W - 140, 86);
-    ctx.fillStyle = '#ffffff'; ctx.font = '900 16px Verdana';
-    ctx.fillText(ITEMS[p.item].label.split(' ')[0], W - 76, 78);
-    ctx.fillText(ITEMS[p.item].label.split(' ')[1] || '', W - 76, 100);
+function panel(ctx, x, y, w, h, r = 12) {
+  ctx.save();
+  ctx.fillStyle = "rgba(29,12,54,0.62)";
+  ctx.strokeStyle = "rgba(255,209,102,0.55)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function text(ctx, str, x, y, size, color = "#fff3df", align = "left", weight = 800) {
+  ctx.save();
+  ctx.font = `${weight} ${size}px "Trebuchet MS", "Segoe UI", sans-serif`;
+  ctx.textAlign = align;
+  ctx.textBaseline = "middle";
+  ctx.lineWidth = Math.max(2, size / 9);
+  ctx.strokeStyle = "rgba(43,16,64,0.75)";
+  ctx.strokeText(str, x, y);
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+  ctx.restore();
+}
+
+// state: {player, position, lap, raceTime, standings, minimap, karts,
+//         trackLength, message, countdown, driftCharge, paused, muted}
+export function drawHUD(ctx, W, H, s) {
+  const u = H / 540; // scale unit so the HUD fits any canvas size
+
+  // Position + lap, top-left.
+  panel(ctx, 14 * u, 12 * u, 150 * u, 86 * u);
+  text(ctx, ordinal(s.position), 30 * u, 44 * u, 44 * u, s.position === 1 ? "#ffd166" : "#fff3df");
+  text(ctx, "/ 8", 104 * u, 52 * u, 22 * u, "#ffc9a3");
+  text(ctx, `LAP ${Math.min(s.lap, TOTAL_LAPS)}/${TOTAL_LAPS}`, 30 * u, 82 * u, 19 * u, "#a0f0ff");
+
+  // Race clock, top-centre.
+  panel(ctx, W / 2 - 62 * u, 12 * u, 124 * u, 36 * u, 10 * u);
+  text(ctx, formatTime(s.raceTime), W / 2, 31 * u, 21 * u, "#fff3df", "center");
+
+  // Live standings, top-right.
+  const sw = 132 * u, rowH = 21 * u;
+  panel(ctx, W - sw - 14 * u, 12 * u, sw, rowH * 8 + 14 * u);
+  s.standings.forEach((kart, i) => {
+    const y = 12 * u + 16 * u + i * rowH;
+    ctx.fillStyle = kart.body;
+    ctx.beginPath();
+    ctx.arc(W - sw + 6 * u, y, 6 * u, 0, Math.PI * 2);
+    ctx.fill();
+    text(ctx, `${i + 1}. ${kart.name}`, W - sw + 18 * u, y, 15 * u,
+      kart.player ? "#ffd166" : "#fff3df", "left", kart.player ? 900 : 700);
+  });
+
+  // Held item, bottom-left. Pulses when ready to fire.
+  const item = s.player.item;
+  const pulse = item ? 1 + Math.sin(performance.now() / 180) * 0.04 : 1;
+  ctx.save();
+  ctx.translate(58 * u, H - 58 * u);
+  ctx.scale(pulse, pulse);
+  panel(ctx, -44 * u, -44 * u, 88 * u, 88 * u, 16 * u);
+  if (item) {
+    text(ctx, item.icon, 0, -10 * u, 42 * u, "#fff", "center");
+    text(ctx, item.name.split(" ")[0].toUpperCase(), 0, 28 * u, 14 * u, "#ffd166", "center", 900);
   } else {
-    ctx.fillStyle = 'rgba(255,243,214,0.5)'; ctx.font = '900 34px Verdana';
-    ctx.fillText('—', W - 109, 84);
+    text(ctx, "—", 0, -6 * u, 34 * u, "rgba(255,243,223,0.4)", "center");
+    text(ctx, "NO ITEM", 0, 28 * u, 12 * u, "rgba(255,243,223,0.5)", "center", 700);
   }
-  // standings tower, right side
-  panel(ctx, W - 196, 140, 174, 8 * 27 + 18);
-  ctx.textAlign = 'left'; ctx.font = '800 16px Verdana';
-  st.standings.forEach((r, i) => {
-    const y = 140 + 24 + i * 27;
-    if (r.isPlayer) {
-      ctx.fillStyle = 'rgba(255,207,63,0.28)';
-      ctx.beginPath(); ctx.roundRect(W - 188, y - 12, 158, 24, 8); ctx.fill();
-    }
-    ctx.fillStyle = r.body;
-    ctx.beginPath(); ctx.arc(W - 172, y, 8, 0, 7); ctx.fill();
-    ctx.fillStyle = r.isPlayer ? '#ffe9a8' : '#fff3d6';
-    ctx.fillText(`${i + 1} ${r.name}${r.finished ? ' 🏁' : ''}`, W - 156, y + 1);
-  });
-  // speedometer, bottom right
-  const kmh = Math.round(p.speed / 3400 * 132);
-  panel(ctx, W - 230, H - 118, 208, 96);
-  ctx.textAlign = 'right';
-  ctx.fillStyle = p.boost > 0 ? '#8cdcff' : '#ffffff';
-  ctx.font = '900 54px Verdana';
-  ctx.fillText(String(kmh), W - 96, H - 78);
-  ctx.fillStyle = '#ffd98a'; ctx.font = '800 17px Verdana';
-  ctx.fillText('km/h', W - 42, H - 62);
-  ctx.fillStyle = 'rgba(255,255,255,0.18)';
-  ctx.beginPath(); ctx.roundRect(W - 210, H - 44, 168, 12, 6); ctx.fill();
-  ctx.fillStyle = p.boost > 0 ? '#54c8ff' : '#ff9e3d';
+  ctx.restore();
+  if (item) text(ctx, "SPACE", 58 * u, H - 8 * u, 12 * u, "#ffc9a3", "center", 700);
+
+  // Drift charge meter under the item box area, centre-bottom.
+  if (s.driftCharge > 0.02) {
+    const bw = 180 * u, bx = W / 2 - bw / 2, by = H - 26 * u;
+    panel(ctx, bx - 6 * u, by - 9 * u, bw + 12 * u, 18 * u, 9 * u);
+    const grad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+    grad.addColorStop(0, "#4cc9f0");
+    grad.addColorStop(0.6, "#ffd166");
+    grad.addColorStop(1, "#ff6b35");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.roundRect(bx, by - 4 * u, bw * Math.min(1, s.driftCharge), 8 * u, 4 * u);
+    ctx.fill();
+    text(ctx, "DRIFT", W / 2, by - 18 * u, 12 * u, "#a0f0ff", "center", 900);
+  }
+
+  // Minimap + speed, bottom-right.
+  const mm = 118 * u, mmX = W - mm - 16 * u, mmY = H - mm - 64 * u;
+  panel(ctx, mmX - 8 * u, mmY - 8 * u, mm + 16 * u, mm + 16 * u, 14 * u);
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,243,223,0.85)";
+  ctx.lineWidth = 5 * u;
+  ctx.lineJoin = "round";
   ctx.beginPath();
-  ctx.roundRect(W - 210, H - 44, 168 * Math.min(1, p.speed / 4600), 12, 6); ctx.fill();
-  if (p.drifting) {
-    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd54f'; ctx.font = '900 24px Verdana';
-    ctx.fillText('DRIFT!', W / 2, H - 262);
-  }
-  drawMinimap(ctx, st);
-  if (st.toast && st.time < st.toastUntil) {
-    ctx.textAlign = 'center';
-    ctx.font = '900 30px Verdana';
-    ctx.lineWidth = 7; ctx.strokeStyle = 'rgba(30,12,50,0.9)';
-    ctx.strokeText(st.toast, W / 2, 158);
-    ctx.fillStyle = '#ffe9a8';
-    ctx.fillText(st.toast, W / 2, 158);
-  }
-}
-
-function drawMinimap(ctx, st) {
-  const cx = 112, cy = H - 112, rx = 82, ry = 66;
-  panel(ctx, 18, H - 196, 188, 174);
-  ctx.strokeStyle = 'rgba(255,243,214,0.85)'; ctx.lineWidth = 7;
-  ctx.beginPath();
-  for (let i = 0; i <= 60; i++) {
-    const t = i / 60 * Math.PI * 2;
-    const wob = 1 + 0.16 * Math.sin(t * 3 + 1);
-    const x = cx + Math.cos(t) * rx * wob * 0.92;
-    const y = cy + Math.sin(t) * ry * wob;
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  }
-  ctx.closePath(); ctx.stroke();
-  const len = st.segs.length * 200;
-  for (const r of st.racers) {
-    const t = (((r.z % len) + len) % len) / len * Math.PI * 2 - Math.PI / 2;
-    const wob = 1 + 0.16 * Math.sin((t + Math.PI / 2) * 3 + 1);
-    const x = cx + Math.cos(t) * rx * wob * 0.92;
-    const y = cy + Math.sin(t) * ry * wob;
-    ctx.fillStyle = r.body;
-    ctx.strokeStyle = r.isPlayer ? '#ffffff' : 'rgba(30,12,50,0.8)';
-    ctx.lineWidth = r.isPlayer ? 3 : 1.5;
-    ctx.beginPath(); ctx.arc(x, y, r.isPlayer ? 8 : 6, 0, 7); ctx.fill(); ctx.stroke();
-  }
-  ctx.fillStyle = '#ffd98a'; ctx.font = '800 14px Verdana'; ctx.textAlign = 'center';
-  ctx.fillText('PAPAYA BAY', cx, H - 36);
-}
-
-export function drawBanner(ctx, text, sub) {
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = '900 92px Verdana';
-  ctx.lineWidth = 16; ctx.strokeStyle = 'rgba(30,12,50,0.92)';
-  ctx.strokeText(text, W / 2, H * 0.36);
-  const g = ctx.createLinearGradient(0, H * 0.36 - 50, 0, H * 0.36 + 50);
-  g.addColorStop(0, '#fff3b0'); g.addColorStop(0.55, '#ffb03a'); g.addColorStop(1, '#e2492f');
-  ctx.fillStyle = g;
-  ctx.fillText(text, W / 2, H * 0.36);
-  if (sub) {
-    ctx.font = '800 27px Verdana';
-    ctx.lineWidth = 8; ctx.strokeText(sub, W / 2, H * 0.36 + 72);
-    ctx.fillStyle = '#fff3d6'; ctx.fillText(sub, W / 2, H * 0.36 + 72);
-  }
-}
-
-export function drawTitle(ctx, st) {
-  ctx.fillStyle = 'rgba(24,8,44,0.42)';
-  ctx.fillRect(0, 0, W, H);
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = '900 96px Verdana';
-  ctx.lineWidth = 18; ctx.strokeStyle = 'rgba(30,12,50,0.95)';
-  ctx.strokeText('PAPAYA BAY', W / 2, 150);
-  const g = ctx.createLinearGradient(0, 100, 0, 200);
-  g.addColorStop(0, '#fff3b0'); g.addColorStop(0.55, '#ffb03a'); g.addColorStop(1, '#e2492f');
-  ctx.fillStyle = g; ctx.fillText('PAPAYA BAY', W / 2, 150);
-  ctx.font = '900 54px Verdana';
-  ctx.lineWidth = 12; ctx.strokeText('KART CUP', W / 2, 228);
-  ctx.fillStyle = '#7dffcb'; ctx.fillText('KART CUP', W / 2, 228);
-  ctx.font = '800 25px Verdana'; ctx.fillStyle = '#fff3d6';
-  ctx.fillText('8 karts · 3 laps · chili boosts, mango peels & one hidden shortcut', W / 2, 292);
-  const pulse = 0.75 + Math.sin(st.time * 4) * 0.25;
-  ctx.globalAlpha = pulse;
-  ctx.font = '900 36px Verdana'; ctx.fillStyle = '#ffe9a8';
-  ctx.fillText('PRESS ENTER OR CLICK TO RACE', W / 2, 560);
-  ctx.globalAlpha = 1;
-  ctx.font = '700 21px Verdana'; ctx.fillStyle = 'rgba(255,243,214,0.9)';
-  ctx.fillText('↑ / W gas · ← → steer · SHIFT drift for a mini-boost · SPACE use item', W / 2, 612);
-  ctx.fillText('Mouse: hold a side to steer, click the middle for your item', W / 2, 646);
-}
-
-export function drawResults(ctx, st) {
-  ctx.fillStyle = 'rgba(24,8,44,0.55)';
-  ctx.fillRect(0, 0, W, H);
-  panel(ctx, W / 2 - 300, 92, 600, 500);
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = '900 58px Verdana'; ctx.fillStyle = '#ffe9a8';
-  const place = st.place;
-  ctx.fillText(place === 1 ? '🏆 YOU WIN!' : `FINISHED ${place}${['st','nd','rd'][place - 1] || 'th'}`, W / 2, 152);
-  ctx.font = '800 24px Verdana'; ctx.fillStyle = '#fff3d6';
-  ctx.fillText(`Your time ${fmtTime(st.raceTime)} · best lap ${st.bestLap ? fmtTime(st.bestLap) : '—'}`, W / 2, 202);
-  ctx.textAlign = 'left'; ctx.font = '800 24px Verdana';
-  st.standings.forEach((r, i) => {
-    const y = 252 + i * 38;
-    if (r.isPlayer) {
-      ctx.fillStyle = 'rgba(255,207,63,0.3)';
-      ctx.beginPath(); ctx.roundRect(W / 2 - 262, y - 17, 524, 34, 10); ctx.fill();
-    }
-    ctx.fillStyle = r.body;
-    ctx.beginPath(); ctx.arc(W / 2 - 228, y, 11, 0, 7); ctx.fill();
-    ctx.fillStyle = '#fff3d6';
-    ctx.fillText(`${i + 1}.  ${r.name}`, W / 2 - 204, y);
-    ctx.textAlign = 'right';
-    ctx.fillText(r.finished ? fmtTime(r.finished) : `lap ${Math.min(r.lap, 3)}/3`, W / 2 + 238, y);
-    ctx.textAlign = 'left';
+  s.minimap.forEach((p, i) => {
+    const x = mmX + p.x * mm, y = mmY + p.y * mm;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
-  ctx.textAlign = 'center'; ctx.font = '900 27px Verdana'; ctx.fillStyle = '#7dffcb';
-  ctx.fillText('PRESS ENTER TO RACE AGAIN', W / 2, 566);
+  ctx.closePath();
+  ctx.stroke();
+  for (const kart of s.karts) {
+    const frac = ((kart.dist % s.trackLength) + s.trackLength) % s.trackLength / s.trackLength;
+    const p = s.minimap[Math.floor(frac * s.minimap.length) % s.minimap.length];
+    ctx.fillStyle = kart.body;
+    ctx.strokeStyle = kart.player ? "#ffffff" : "rgba(29,12,54,0.8)";
+    ctx.lineWidth = kart.player ? 2.4 * u : 1.2 * u;
+    ctx.beginPath();
+    ctx.arc(mmX + p.x * mm, mmY + p.y * mm, (kart.player ? 6 : 4.4) * u, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const kmh = Math.round((s.player.speed / (200 * 62)) * 148);
+  text(ctx, `${kmh}`, W - 92 * u, H - 34 * u, 40 * u, "#fff3df", "right", 900);
+  text(ctx, "km/h", W - 82 * u, H - 26 * u, 16 * u, "#ffc9a3", "left", 700);
+
+  // Centre message banner ("Final lap!", "Rocket away!" ...).
+  if (s.message) {
+    const a = Math.min(1, s.messageT / 0.12, (2.6 - s.messageT) / 0.4 + 1);
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, a));
+    text(ctx, s.message, W / 2, H * 0.30, 40 * u, "#ffd166", "center", 900);
+    ctx.restore();
+  }
+
+  // Countdown numerals.
+  if (s.countdown !== null && s.countdown !== undefined) {
+    const label = s.countdown > 0 ? String(Math.ceil(s.countdown)) : "GO!";
+    const frac = s.countdown > 0 ? 1 - (s.countdown % 1) : 1;
+    ctx.save();
+    ctx.translate(W / 2, H * 0.38);
+    const scale = 1 + frac * 0.25;
+    ctx.scale(scale, scale);
+    text(ctx, label, 0, 0, s.countdown > 0 ? 110 * u : 96 * u,
+      s.countdown > 0 ? "#fff3df" : "#8affc1", "center", 900);
+    ctx.restore();
+  }
+
+  if (s.paused) {
+    ctx.fillStyle = "rgba(20,8,40,0.55)";
+    ctx.fillRect(0, 0, W, H);
+    text(ctx, "PAUSED", W / 2, H * 0.42, 54 * u, "#ffd166", "center", 900);
+    text(ctx, "Press P to resume · M to mute", W / 2, H * 0.42 + 46 * u, 19 * u, "#fff3df", "center", 700);
+  }
+  if (s.muted) text(ctx, "MUTED (M)", W - 16 * u, H - 8 * u, 12 * u, "#ffc9a3", "right", 700);
+}
+
+export function drawTitle(ctx, W, H, time, playerKart) {
+  const u = H / 540;
+  // Soft darkening at the top so the logo pops over the sunset.
+  const grad = ctx.createLinearGradient(0, 0, 0, H * 0.62);
+  grad.addColorStop(0, "rgba(29,12,54,0.55)");
+  grad.addColorStop(1, "rgba(29,12,54,0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H * 0.62);
+
+  text(ctx, "PAPAYA BAY", W / 2, H * 0.16, 76 * u, "#ffd166", "center", 900);
+  text(ctx, "KART CUP", W / 2, H * 0.16 + 66 * u, 58 * u, "#ff8c42", "center", 900);
+  text(ctx, "8 racers · 3 laps · one golden sunset", W / 2, H * 0.16 + 116 * u, 20 * u, "#fff3df", "center", 700);
+
+  // Hero kart bouncing gently under the logo.
+  const bounce = Math.abs(Math.sin(time * 2.4)) * 8 * u;
+  drawKart(ctx, W / 2, H * 0.72 - bounce, W * 0.19, playerKart, { lean: Math.sin(time * 1.8) * 0.35, time });
+
+  const blink = 0.65 + Math.sin(time * 4) * 0.35;
+  ctx.save();
+  ctx.globalAlpha = blink;
+  text(ctx, "PRESS ENTER TO RACE", W / 2, H * 0.82, 30 * u, "#8affc1", "center", 900);
+  ctx.restore();
+
+  panel(ctx, W / 2 - 300 * u, H * 0.875, 600 * u, 52 * u, 12 * u);
+  text(ctx, "↑ gas · ↓ brake · ←/→ steer · SHIFT drift · SPACE item · P pause",
+    W / 2, H * 0.875 + 17 * u, 16.5 * u, "#fff3df", "center", 700);
+  text(ctx, "Grab crates, ride boost pads, brave the jungle shortcut!",
+    W / 2, H * 0.875 + 38 * u, 15 * u, "#ffc9a3", "center", 700);
+}
+
+export function drawResults(ctx, W, H, standings, player, raceTime, time) {
+  const u = H / 540;
+  ctx.fillStyle = "rgba(24,10,46,0.62)";
+  ctx.fillRect(0, 0, W, H);
+
+  const place = standings.indexOf(player) + 1;
+  const headline = place === 1 ? "🏆 CUP CHAMPION!" : place <= 3 ? "PODIUM FINISH!" : `${ordinal(place).toUpperCase()} PLACE`;
+  text(ctx, headline, W / 2, H * 0.13, 52 * u, place === 1 ? "#ffd166" : "#fff3df", "center", 900);
+  text(ctx, `Your time ${formatTime(player.finishTime || raceTime)}`, W / 2, H * 0.13 + 44 * u, 20 * u, "#a0f0ff", "center", 700);
+
+  const bw = 430 * u, bx = W / 2 - bw / 2, by = H * 0.27, rowH = 40 * u;
+  panel(ctx, bx, by, bw, rowH * 8 + 18 * u, 16 * u);
+  standings.forEach((kart, i) => {
+    const y = by + 28 * u + i * rowH;
+    if (kart.player) {
+      ctx.fillStyle = "rgba(255,209,102,0.20)";
+      ctx.beginPath();
+      ctx.roundRect(bx + 8 * u, y - rowH / 2 + 3 * u, bw - 16 * u, rowH - 6 * u, 9 * u);
+      ctx.fill();
+    }
+    text(ctx, ordinal(i + 1), bx + 52 * u, y, 21 * u, i === 0 ? "#ffd166" : "#fff3df", "right", 900);
+    ctx.fillStyle = kart.body;
+    ctx.beginPath();
+    ctx.arc(bx + 82 * u, y, 10 * u, 0, Math.PI * 2);
+    ctx.fill();
+    text(ctx, kart.name, bx + 104 * u, y, 21 * u, kart.player ? "#ffd166" : "#fff3df", "left", kart.player ? 900 : 700);
+    const t = kart.finished ? formatTime(kart.finishTime) : "—";
+    text(ctx, t, bx + bw - 26 * u, y, 19 * u, "#ffc9a3", "right", 700);
+  });
+
+  const blink = 0.65 + Math.sin(time * 4) * 0.35;
+  ctx.save();
+  ctx.globalAlpha = blink;
+  text(ctx, "PRESS ENTER TO RACE AGAIN", W / 2, by + rowH * 8 + 52 * u, 24 * u, "#8affc1", "center", 900);
+  ctx.restore();
 }

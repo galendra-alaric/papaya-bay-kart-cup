@@ -1,356 +1,453 @@
-// Papaya Bay Kart Cup — race logic: driving, drifting, items,
-// rival AI, laps and the finish. Rendering lives in render.js.
-import { buildTrack, SEG_LEN, segmentAt, trackLength } from './track.js';
-import { makeRacers, rankRacers } from './karts.js';
-import { rollItem, ITEMS } from './items.js';
-import { keys, bindInput, takeItemPress } from './input.js';
-import { unlockAudio, engineSound, sfx } from './audio.js';
-import { render } from './render.js';
-import { drawTitle, drawResults } from './hud.js';
+// Papaya Bay Kart Cup — race orchestration.
+// States: title -> countdown -> race -> results. The player kart is driven
+// by keyboard/touch; seven AI rivals, item crates, hazards and projectiles
+// share one world object so every system sees the same race.
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const MAX_SPEED = 3400, BOOST_SPEED = 4600, LAPS = 3;
+import { buildTrack, minimapPoints, SEG_LEN, TOTAL_LAPS } from "./track.js";
+import {
+  makeGrid, updateAI, separateField, rankField, positionOf, lapOf,
+  MAX_SPEED, ACCEL, BRAKE, DECEL, OFFROAD_MAX, OFFROAD_DECEL,
+} from "./karts.js";
+import { rollItem, useItem, updateWorld, hitKart } from "./items.js";
+import { renderScene } from "./render.js";
+import { drawHUD, drawTitle, drawResults, ordinal } from "./hud.js";
+import { createInput } from "./input.js";
+import { initAudio, engine, sfx, setMuted, isMuted } from "./audio.js";
 
-const st = {
-  segs: buildTrack(), racers: makeRacers(), time: 0, raceTime: 0,
-  mode: 'title', countdown: 0, banner: '', bannerSub: '',
-  toast: '', toastUntil: 0, roulette: 0, place: 8, standings: [],
-  skyShift: 0, steerVis: 0, bestLap: 0, rockets: [], frozen: false,
-};
-st.player = st.racers[0];
-const LEN = trackLength(st.segs);
-st.standings = rankRacers(st.racers, LEN);
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+document.getElementById("fallback").remove();
 
-function toast(text, secs = 2.2) {
-  st.toast = text;
-  st.toastUntil = st.time + secs;
-}
+const track = buildTrack();
+const minimap = minimapPoints(track);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+let state = "title"; // title | countdown | race | results
+let karts, player, world, particles, crateTaken;
+let raceTime = 0, countdown = 0, lastCountBeep = 99;
+let message = null, messageT = 0;
+let skyOffset = 0, shake = 0, time = 0;
+let drift = { active: false, dir: 0, charge: 0 };
+let stagedDrift = false; // screenshot staging holds the drift pose
+let playerSpinAngle = 0, bumpCooldown = 0, finishTimer = -1;
+let paused = false;
 
 function resetRace() {
-  st.segs = buildTrack();
-  st.racers = makeRacers();
-  st.player = st.racers[0];
-  st.raceTime = 0; st.roulette = 0; st.bestLap = 0; st.rockets = [];
-  st.banner = ''; st.toast = '';
-  for (const r of st.racers) { r.total = r.z; r.star = 0; r.drifting = false; }
-  st.standings = rankRacers(st.racers, LEN);
-  st.place = st.standings.indexOf(st.player) + 1;
+  karts = makeGrid(track);
+  player = karts.find(k => k.player);
+  world = { karts, hazards: [], projectiles: [] };
+  particles = [];
+  crateTaken = new Set();
+  raceTime = 0;
+  message = null;
+  drift = { active: false, dir: 0, charge: 0 };
+  stagedDrift = false;
+  playerSpinAngle = 0;
+  finishTimer = -1;
+  paused = false;
 }
-resetRace();
+
+function setMessage(text) {
+  message = text;
+  messageT = 0;
+}
+
+// --- Particles (screen space) ----------------------------------------------
+function spawn(p) { particles.push({ life: p.maxLife, ...p }); }
+function smoke(x, y, n = 2, color = "rgba(240,235,255,0.8)") {
+  for (let i = 0; i < n; i++) spawn({
+    x: x + (Math.random() - 0.5) * 70, y: y + (Math.random() - 0.5) * 10,
+    vx: (Math.random() - 0.5) * 60, vy: -30 - Math.random() * 50,
+    size: 7 + Math.random() * 9, color, maxLife: 0.55 + Math.random() * 0.4,
+    grav: -40, grow: true, alpha: 0.55,
+  });
+}
+function sparks(x, y, n = 10, color = "#ffd166") {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 90 + Math.random() * 240;
+    spawn({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
+      size: 2.5 + Math.random() * 3, color, maxLife: 0.4 + Math.random() * 0.35, grav: 320 });
+  }
+}
+function confetti(n = 90) {
+  const colors = ["#ffd166", "#ff8c42", "#ef476f", "#4cc9f0", "#8affc1", "#f15bb5"];
+  for (let i = 0; i < n; i++) spawn({
+    x: Math.random() * W, y: -20 - Math.random() * H * 0.4,
+    vx: (Math.random() - 0.5) * 70, vy: 90 + Math.random() * 130,
+    size: 3.5 + Math.random() * 4, color: colors[i % colors.length],
+    maxLife: 2.6 + Math.random() * 1.4, grav: 55,
+  });
+}
+function updateParticles(dt) {
+  for (const p of particles) {
+    p.life -= dt;
+    p.vy += (p.grav || 0) * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  particles = particles.filter(p => p.life > 0);
+}
+
+// --- Item / hazard events ----------------------------------------------------
+function onWorldEvent(kind, kart, result) {
+  const px = W / 2, py = H * 0.86;
+  if (kind === "rocket-hit" || kind === "peel-hit") {
+    if (kart === player) {
+      if (result === "spun") { shake = 0.45; sfx.hit(); setMessage("Spun out!"); sparks(px, py, 16, "#ff8c42"); }
+      else if (result === "blocked") { sfx.blocked(); setMessage("Coco Shield saved you!"); }
+      else if (result === "immune") { setMessage("Bay Star power!"); }
+    } else if (result === "spun") {
+      setMessage(kind === "rocket-hit" ? `Rocket hits ${kart.name}!` : `${kart.name} slipped!`);
+      sfx.hit();
+    } else if (result === "blocked") {
+      setMessage(`${kart.name}'s shield blocked it!`);
+    }
+  }
+}
+
+function fireItem(kart) {
+  const event = useItem(kart, world);
+  if (!event) return;
+  if (kart === player) {
+    if (event === "boost") { sfx.boost(); setMessage("Chili Boost!"); }
+    if (event === "shield") { sfx.shield(); setMessage("Coco Shield up!"); }
+    if (event === "star") { sfx.star(); setMessage("BAY STAR!"); }
+    if (event === "drop") { sfx.drop(); setMessage("Mango Peel dropped!"); }
+    if (event === "rocket") { sfx.rocket(); setMessage("Papaya Rocket away!"); }
+  } else if (event === "rocket") {
+    sfx.rocket();
+  }
+}
+
+// --- Player driving ------------------------------------------------------------
+function updatePlayer(dt) {
+  const seg = track.segAt(player.z);
+  const speedPct = player.speed / MAX_SPEED;
+  const steer = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+
+  if (player.spin > 0) {
+    player.spin -= dt;
+    playerSpinAngle += dt * 11;
+    player.speed = Math.max(0, player.speed - MAX_SPEED * 1.5 * dt);
+    if (player.spin <= 0) playerSpinAngle = 0;
+  } else if (player.finished) {
+    // Victory lap autopilot: cruise and wave at the crowd.
+    player.speed = clamp(player.speed + (MAX_SPEED * 0.55 - player.speed) * dt, 0, MAX_SPEED);
+    player.x += clamp(-seg.curve * 0.12 - player.x, -dt, dt);
+  } else {
+    // Steering authority grows with speed, then settles at the top end.
+    const authority = dt * 1.72 * Math.min(1, speedPct * 2.4);
+    player.x += steer * authority;
+    // Centrifugal push flings you wide in fast bends.
+    player.x -= dt * seg.curve * speedPct * 0.30;
+
+    // Drift: hold Shift into a steer to charge, release for a mini-boost.
+    const wantDrift = (input.drift && steer !== 0 && speedPct > 0.42) || stagedDrift;
+    if (wantDrift) {
+      if (!drift.active) { drift.active = true; drift.dir = steer || 1; drift.charge = 0; }
+      if (steer !== 0) drift.dir = steer;
+      drift.charge = Math.min(1, drift.charge + dt / 1.05);
+      player.x += steer * dt * 0.55;
+      smoke(W / 2 - steer * 46, H * 0.965, 2);
+      if (drift.charge > 0.55) sparks(W / 2 - steer * 58, H * 0.95, 2, drift.charge > 0.9 ? "#ff6b35" : "#4cc9f0");
+      if (Math.random() < dt * 6) sfx.drift();
+    } else if (drift.active) {
+      if (drift.charge > 0.32) {
+        player.boost = Math.max(player.boost, 0.55 + drift.charge * 0.95);
+        sfx.boost();
+        setMessage(drift.charge > 0.9 ? "MAX DRIFT BOOST!" : "Drift boost!");
+        sparks(W / 2, H * 0.94, 14, "#ffd166");
+      }
+      drift.active = false;
+      drift.charge = 0;
+    }
+
+    // Throttle / brake / coast.
+    if (input.gas) player.speed += ACCEL * dt;
+    else if (input.brake) player.speed += BRAKE * dt;
+    else player.speed += DECEL * dt;
+
+    // Off-road: sand and grass drag you down — unless you found the
+    // jungle shortcut ribbon on the right of the long left-hander.
+    const onShortcut = seg.shortcut && player.x > 1.02 && player.x < 2.3;
+    if (Math.abs(player.x) > 1 && !onShortcut && player.boost <= 0 && player.star <= 0) {
+      if (player.speed > OFFROAD_MAX) player.speed += OFFROAD_DECEL * dt;
+      if (player.speed > MAX_SPEED * 0.2) smoke(W / 2, H * 0.97, 1, "rgba(214,178,128,0.85)");
+    }
+    if (onShortcut && player.speed > MAX_SPEED * 0.5 && Math.random() < dt * 2)
+      setMessage("Jungle shortcut!");
+
+    const top = player.boost > 0 ? MAX_SPEED * 1.3 : player.star > 0 ? MAX_SPEED * 1.18 : MAX_SPEED;
+    player.speed = clamp(player.speed, 0, top);
+    if (player.boost > 0) {
+      player.boost -= dt;
+      if (player.speed < MAX_SPEED * 1.22) player.speed += ACCEL * 1.5 * dt;
+    }
+    if (player.star > 0) {
+      player.star -= dt;
+      sparks(W / 2 + (Math.random() - 0.5) * 130, H * 0.88, 1, "#ffe45e");
+    }
+  }
+
+  player.x = clamp(player.x, -2.7, 2.7);
+  player.steerVis = drift.active ? drift.dir * 1.7 : steer;
+
+  const prevLap = lapOf(player, track);
+  const prevSeg = track.segAt(player.z);
+  const dz = player.speed * dt;
+  player.z += dz;
+  player.dist += dz;
+  if (player.z >= track.length) player.z -= track.length;
+  const segNow = track.segAt(player.z);
+
+  // Boost pads.
+  if (segNow.boost && Math.abs(player.x) < 0.62 && player.speed > MAX_SPEED * 0.25
+      && player.boost < 0.35) {
+    player.boost = 0.95;
+    sfx.boost();
+    sparks(W / 2, H * 0.95, 10, "#4cc9f0");
+  }
+
+  // Item crates: grab one when you cross its row on its line.
+  if (segNow !== prevSeg && segNow.crates.length && !player.item && !player.finished) {
+    for (const offset of segNow.crates) {
+      const key = `${prevLap}:${segNow.i}:${offset}`;
+      if (Math.abs(player.x - offset) < 0.36 && !crateTaken.has(key)) {
+        crateTaken.add(key);
+        player.item = rollItem(positionOf(karts, player));
+        sfx.pickup();
+        setMessage(`${player.item.icon} ${player.item.name}!`);
+        sparks(W / 2, H * 0.8, 12, "#ffb703");
+        break;
+      }
+    }
+  }
+
+  // Lap / finish bookkeeping.
+  const lap = lapOf(player, track);
+  if (lap > prevLap && !player.finished) {
+    if (lap === TOTAL_LAPS) { setMessage("FINAL LAP!"); sfx.lap(); }
+    else if (lap < TOTAL_LAPS) { setMessage(`Lap ${lap}`); sfx.lap(); }
+  }
+  if (!player.finished && player.dist >= TOTAL_LAPS * track.length) {
+    player.finished = true;
+    player.finishTime = raceTime;
+    finishTimer = 2.4;
+    confetti(110);
+    sfx.fanfare();
+    setMessage(`FINISH — ${ordinal(positionOf(karts, player))}!`);
+  }
+}
+
+function updateRivals(dt) {
+  for (const kart of karts) {
+    if (kart === player) continue;
+    updateAI(kart, dt, track, player, raceTime);
+    if (!kart.finished && kart.dist >= TOTAL_LAPS * track.length) {
+      kart.finished = true;
+      kart.finishTime = raceTime;
+    }
+    // Rivals pick up and use items on their own rhythm.
+    kart.itemTimer -= dt;
+    if (kart.itemTimer <= 0 && !kart.finished && kart.spin <= 0) {
+      kart.itemTimer = 6 + Math.random() * 9;
+      if (!kart.item) kart.item = rollItem(positionOf(karts, kart));
+      fireItem(kart);
+    }
+  }
+  separateField(karts);
+
+  // Player vs rival contact.
+  bumpCooldown -= dt;
+  for (const kart of karts) {
+    if (kart === player || kart.finished) continue;
+    if (kart.dist - player.dist > -SEG_LEN * 0.2
+        && kart.dist - player.dist < SEG_LEN * 0.85
+        && Math.abs(kart.x - player.x) < 0.37 && player.speed > MAX_SPEED * 0.1) {
+      if (player.star > 0) {
+        if (hitKart(kart, "star") === "spun") { setMessage(`Star power flattens ${kart.name}!`); sfx.hit(); }
+      } else if (bumpCooldown <= 0 && player.spin <= 0) {
+        bumpCooldown = 0.5;
+        player.speed = Math.min(player.speed, Math.max(kart.speed * 0.9, MAX_SPEED * 0.3));
+        player.x += player.x <= kart.x ? -0.16 : 0.16;
+        shake = Math.max(shake, 0.18);
+        sfx.bump();
+        sparks(W / 2, H * 0.9, 6, "#fff3df");
+      }
+    }
+  }
+}
+
+// --- Input wiring --------------------------------------------------------------
+const input = createInput((name) => {
+  initAudio();
+  if (name === "confirm") {
+    if (state === "title" || state === "results") startCountdown();
+  } else if (name === "item") {
+    if (state === "race") fireItem(player);
+  } else if (name === "pause") {
+    if (state === "race" || state === "countdown") paused = !paused;
+  } else if (name === "mute") {
+    setMuted(!isMuted());
+  }
+});
+canvas.addEventListener("pointerdown", () => {
+  initAudio();
+  if (state === "title" || state === "results") startCountdown();
+});
 
 function startCountdown() {
   resetRace();
-  st.mode = 'countdown';
-  st.countdown = 3.6;
-  st.banner = 'READY?';
-  st.bannerSub = 'Papaya Bay · 3 laps · finish first!';
+  state = "countdown";
+  countdown = 3.2;
+  lastCountBeep = 99;
 }
 
-bindInput(canvas, unlockAudio);
-addEventListener('keydown', e => {
-  if (e.code === 'Enter' && (st.mode === 'title' || st.mode === 'results')) startCountdown();
-});
-canvas.addEventListener('pointerdown', () => {
-  if (st.mode === 'title' || st.mode === 'results') startCountdown();
-});
-
-function useItem(r) {
-  if (!r.item || r.spin > 0) return;
-  const item = r.item;
-  r.item = null;
-  if (item === 'chili') {
-    r.boost = Math.max(r.boost, 2.4);
-    if (r.isPlayer) { sfx.boost(); toast('🌶 CHILI BOOST!'); }
-  } else if (item === 'peel') {
-    const seg = segmentAt(st.segs, r.z - SEG_LEN * 2);
-    seg.peels.push({ x: r.x, owner: r.id, born: st.time });
-    if (r.isPlayer) toast('🥭 Mango peel dropped!');
-  } else if (item === 'shield') {
-    r.shield = 9;
-    if (r.isPlayer) { sfx.shield(); toast('🥥 Coco shield up!'); }
-  } else if (item === 'star') {
-    r.star = 6; r.boost = Math.max(r.boost, 6);
-    if (r.isPlayer) { sfx.boost(); toast('⭐ BAY STAR! Invincible!'); }
-  } else if (item === 'rocket') {
-    const ahead = st.standings[st.standings.indexOf(r) - 1];
-    st.rockets.push({ from: r, target: ahead || null, t: 0.85 });
-    if (r.isPlayer) { sfx.rocket(); toast(ahead ? `🚀 Rocket away — hunting ${ahead.name}!` : '🚀 Rocket away!'); }
-  }
+// --- Staged scenes for screenshots (?shot=grid|drift|item|finish) -------------
+function place(kart, dist, x, speedPct) {
+  kart.dist = dist;
+  kart.z = ((dist % track.length) + track.length) % track.length;
+  kart.x = x;
+  kart.speed = MAX_SPEED * speedPct;
 }
-
-function hitRacer(r, cause) {
-  if (r.star > 0) return;
-  if (r.shield > 0) {
-    r.shield = 0;
-    if (r.isPlayer) { sfx.shield(); toast('🥥 Shield ate the hit!'); }
-    return;
-  }
-  r.spin = 1.2;
-  r.speed *= 0.25;
-  if (r.isPlayer) { sfx.spin(); toast(`💫 ${cause} — you spun out!`); }
-}
-
-function collectPickups(r) {
-  const seg = segmentAt(st.segs, r.z + 300);
-  for (const box of seg.boxes) {
-    if (Math.abs(r.x - box.x) < 0.34 && (!box.taken || st.time > box.taken)) {
-      if (r.isPlayer && (r.item || st.roulette > 0)) continue;
-      if (!r.isPlayer && r.item) continue;
-      box.taken = st.time + 6;
-      const place = st.standings.indexOf(r) + 1;
-      if (r.isPlayer) {
-        st.roulette = 0.9;
-        st.pendingItem = rollItem(place);
-        sfx.pickup();
-      } else {
-        r.item = rollItem(place);
-        r.itemTimer = 1 + Math.random() * 3;
-      }
-    }
-  }
-  for (const pad of seg.pads) {
-    if (Math.abs(r.x - pad.x) < 0.3 && r.boost < 0.4) {
-      r.boost = 1.3;
-      if (r.isPlayer) { sfx.boost(); toast('🔥 Chili pad boost!'); }
-    }
-  }
-  for (let i = seg.peels.length - 1; i >= 0; i--) {
-    const peel = seg.peels[i];
-    if (peel.owner !== r.id && st.time - peel.born > 0.6 && Math.abs(r.x - peel.x) < 0.3) {
-      seg.peels.splice(i, 1);
-      hitRacer(r, 'Mango peel');
-    }
-  }
-}
-
-function updatePlayer(dt) {
-  const p = st.player;
-  const seg = segmentAt(st.segs, p.z + 1200);
-  const speedRatio = p.speed / MAX_SPEED;
-  const steer = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
-  st.steerVis += (steer - st.steerVis) * Math.min(1, dt * 10);
-  const offroad = Math.abs(p.x) > 1.02 && !seg.shortcut;
-  const onShortcut = seg.shortcut && p.x < -0.55 && p.x > -1.7;
-  let top = p.boost > 0 || p.star > 0 ? BOOST_SPEED : MAX_SPEED;
-  if (offroad && !onShortcut) top = Math.min(top, 1450);
-  if (onShortcut) top = Math.max(top, BOOST_SPEED * 0.92);
-  if (p.spin > 0) {
-    p.speed = Math.max(0, p.speed - 2600 * dt);
-  } else if (keys.up) {
-    p.speed += (p.boost > 0 ? 2600 : 1500) * dt;
-  } else if (keys.down) {
-    p.speed -= 3200 * dt;
-  } else {
-    p.speed -= 500 * dt;
-  }
-  p.speed = Math.max(0, Math.min(top, p.speed));
-  // steering and drift: hold SHIFT into a corner to charge a mini-boost
-  const wantDrift = keys.drift && steer !== 0 && p.speed > MAX_SPEED * 0.55 && p.spin <= 0;
-  if (wantDrift && !p.drifting) { p.drifting = true; p.driftDir = steer; p.driftCharge = 0; }
-  if (p.drifting) {
-    if (!keys.drift || p.speed < MAX_SPEED * 0.4) {
-      if (p.driftCharge > 0.75) {
-        p.boost = Math.max(p.boost, 1.1);
-        sfx.boost(); toast('💨 Drift mini-boost!');
-      }
-      p.drifting = false;
-    } else {
-      p.driftCharge = (p.driftCharge || 0) + dt;
-      p.x += p.driftDir * dt * 1.5 * speedRatio;
-    }
-  } else {
-    p.x += steer * dt * 2.15 * (0.35 + speedRatio);
-  }
-  // centrifugal push in corners; the shortcut line rewards bravery
-  p.x -= seg.curve * speedRatio * dt * 0.42;
-  p.x = Math.max(-2.1, Math.min(2.1, p.x));
-  st.skyShift += seg.curve * speedRatio * dt * 130;
-  if (takeItemPress()) useItem(p);
-  // gentle bumps with rivals
-  for (const r of st.racers) {
-    if (r.isPlayer) continue;
-    let dz = ((r.z - p.z) % LEN + LEN) % LEN;
-    if (dz > LEN / 2) dz -= LEN;
-    if (Math.abs(dz) < 420 && Math.abs(r.x - p.x) < 0.34) {
-      if (p.star > 0) hitRacer(r, 'Bay Star');
-      else if (dz > 0 && p.speed > r.speed) { p.speed = r.speed * 0.94; p.x += (p.x < r.x ? -1 : 1) * dt * 1.4; }
-    }
-  }
-}
-
-function updateRival(r, dt) {
-  const seg = segmentAt(st.segs, r.z + 1400);
-  const place = st.standings.indexOf(r) + 1;
-  // rubber-banding keeps the pack honest but beatable
-  const gap = (st.player.total - r.total) / LEN;
-  let top = MAX_SPEED * r.skill * (1 + Math.max(-0.035, Math.min(0.05, gap * 0.12)));
-  top *= 1 - Math.min(0.34, Math.abs(seg.curve) * 0.085);
-  if (r.boost > 0 || r.star > 0) top = BOOST_SPEED * 0.96;
-  if (r.spin > 0) top = 0;
-  r.speed += Math.sign(top - r.speed) * Math.min(Math.abs(top - r.speed), 1250 * dt);
-  r.wobble += dt * (0.5 + r.skill * 0.4);
-  r.lane = Math.sin(r.wobble) * 0.55 - seg.curve * 0.09;
-  r.x += (r.lane - r.x) * Math.min(1, dt * 1.6);
-  if (r.item) {
-    r.itemTimer -= dt;
-    if (r.itemTimer <= 0) useItem(r);
-  }
-  void place;
-}
-
-function advance(r, dt) {
-  const dz = r.speed * dt;
-  r.z += dz;
-  r.total += dz;
-  r.boost = Math.max(0, r.boost - dt);
-  r.shield = Math.max(0, r.shield - dt);
-  r.star = Math.max(0, (r.star || 0) - dt);
-  r.spin = Math.max(0, r.spin - dt);
-  const newLap = r.total < 0 ? 1 : Math.floor(r.total / LEN) + 1;
-  if (newLap > r.lap && !r.finished) {
-    r.lap = newLap;
-    if (r.isPlayer && r.lap <= LAPS) {
-      const lapTime = st.raceTime - r.lapStart;
-      if (r.lapStart > 0 && (!st.bestLap || lapTime < st.bestLap)) st.bestLap = lapTime;
-      r.lapStart = st.raceTime;
-      sfx.lap();
-      toast(r.lap === LAPS ? '🏁 FINAL LAP!' : `Lap ${r.lap} of ${LAPS} — keep pushing!`);
-    }
-  }
-  if (!r.finished && r.total >= LAPS * LEN) {
-    r.finished = st.raceTime;
-    r.lap = LAPS;
-    if (r.isPlayer) finishRace();
-    else toast(`🏁 ${r.name} finished!`);
-  }
-  collectPickups(r);
-}
-
-function finishRace() {
-  st.mode = 'results';
-  st.banner = '';
-  sfx.finish();
-  st.standings = rankRacers(st.racers, LEN);
-  st.place = st.standings.indexOf(st.player) + 1;
-}
-
-function update(dt) {
-  st.time += dt;
-  if (st.mode === 'countdown') {
-    const before = Math.ceil(st.countdown);
-    st.countdown -= dt;
-    const now = Math.ceil(st.countdown);
-    if (now !== before && now >= 1 && now <= 3) sfx.count(false);
-    st.banner = st.countdown > 0.6 ? String(Math.min(3, Math.ceil(st.countdown - 0.6))) : 'GO!';
-    st.bannerSub = st.countdown > 0.6 ? 'On the grid — Papaya Bay Kart Cup' : 'Cross the finish first!';
-    if (keys.up) st.player.speed = Math.min(600, st.player.speed + 900 * dt);
-    if (st.countdown <= 0) {
-      st.mode = 'race';
-      st.banner = 'GO!';
-      setTimeout(() => { if (st.banner === 'GO!') st.banner = ''; }, 900);
-      sfx.count(true);
-      for (const r of st.racers) r.lapStart = 0;
-    }
-    return;
-  }
-  if (st.mode !== 'race') return;
-  st.raceTime += dt;
-  if (st.roulette > 0) {
-    st.roulette -= dt;
-    if (st.roulette <= 0) {
-      st.player.item = st.pendingItem;
-      toast(`${ITEMS[st.player.item].icon} ${ITEMS[st.player.item].label} — ${ITEMS[st.player.item].blurb}`);
-    }
-  }
-  updatePlayer(dt);
-  for (const r of st.racers) if (!r.isPlayer) updateRival(r, dt);
-  for (const r of st.racers) advance(r, dt);
-  for (let i = st.rockets.length - 1; i >= 0; i--) {
-    const rocket = st.rockets[i];
-    rocket.t -= dt;
-    if (rocket.t <= 0) {
-      if (rocket.target && !rocket.target.finished) {
-        hitRacer(rocket.target, 'Papaya rocket');
-        if (rocket.from.isPlayer) toast(`🚀 Rocket hit ${rocket.target.name}!`);
-      }
-      st.rockets.splice(i, 1);
-    }
-  }
-  st.standings = rankRacers(st.racers, LEN);
-  st.place = st.standings.indexOf(st.player) + 1;
-  engineSound(st.player.speed / BOOST_SPEED, st.player.boost > 0);
-}
-
-// --- staged scenes for screenshots: real game state, posed ---
-function stageShot(name) {
+function stageShot(shot) {
   resetRace();
-  st.mode = 'race';
-  st.frozen = true;
-  const P = st.player, R = st.racers;
-  const put = (r, z, x, lap, speed) => {
-    r.z = z; r.total = (lap - 1) * LEN + z; r.x = x; r.lap = lap; r.speed = speed;
-  };
-  if (name === 'grid') {
-    st.banner = 'GO!'; st.bannerSub = '8 karts on the grid — Papaya Bay Kart Cup';
-    st.raceTime = 0.4;
-    put(P, -2750, 0, 1, 900);
-    const rows = [[-1900, -0.45], [-1900, 0.45], [-1050, -0.45], [-1050, 0.45], [-200, -0.45], [-200, 0.45], [650, 0]];
-    R.slice(1).forEach((r, i) => put(r, rows[i][0], rows[i][1], 1, 1500));
-    P.item = 'chili';
-  } else if (name === 'drift') {
-    st.raceTime = 41.27; st.bestLap = 38.4;
-    put(P, 186 * SEG_LEN, 0.25, 2, 3300);
-    P.drifting = true; P.driftDir = 1; P.boost = 1.4; P.item = 'rocket';
-    put(R[1], 189 * SEG_LEN, 0.62, 2, 3100);
-    put(R[3], 192 * SEG_LEN, -0.52, 2, 3150);
-    put(R[2], 182 * SEG_LEN, -0.6, 2, 3000);
-    put(R[6], 178 * SEG_LEN, 0.6, 2, 2950);
-    put(R[4], 172 * SEG_LEN, 0, 2, 2900);
-    put(R[5], 168 * SEG_LEN, -0.3, 2, 2850);
-    put(R[7], 164 * SEG_LEN, 0.3, 2, 2800);
-    toast('💨 Drift mini-boost — Papaya Hairpin!', 99);
-  } else if (name === 'item') {
-    st.raceTime = 63.85; st.bestLap = 37.9;
-    put(P, 96 * SEG_LEN, -0.15, 2, 3250);
-    P.shield = 6; P.item = 'peel';
-    put(R[3], 101 * SEG_LEN, 0.2, 2, 700); R[3].spin = 0.9;
-    put(R[1], 106 * SEG_LEN, -0.55, 2, 3180);
-    put(R[2], 92 * SEG_LEN, 0.55, 2, 3050);
-    put(R[6], 88 * SEG_LEN, -0.5, 2, 2980);
-    put(R[4], 84 * SEG_LEN, 0.2, 2, 2920);
-    put(R[5], 80 * SEG_LEN, -0.2, 2, 2860);
-    put(R[7], 76 * SEG_LEN, 0.45, 2, 2790);
-    st.segs[99].peels.push({ x: -0.45, owner: 0, born: -9 });
-    toast('🚀 Rocket hit PLUM — coco shield up!', 99);
-  } else if (name === 'finish') {
-    st.raceTime = 112.46; st.bestLap = 36.82;
-    put(P, 400, 0, 3, 3300); P.total = 3 * LEN + 400; P.finished = 112.46; P.boost = 1;
-    const gaps = [1.84, 3.27, 4.9, 6.4, 8.1, 10.3, 13.6];
-    R.slice(1).forEach((r, i) => {
-      put(r, LEN - (i + 2) * 1400, (i % 2 ? 0.45 : -0.45), 3, 3000);
-      r.total = 3 * LEN - (i + 2) * 1400;
-      if (i < 3) r.finished = 112.46 + gaps[i];
+  const L = track.length;
+  const rivals = karts.filter(k => !k.player);
+  if (shot === "grid") {
+    state = "countdown";
+    countdown = 0; // GO!
+    for (const k of karts) k.speed = MAX_SPEED * 0.34;
+    player.item = rollItem(5);
+  } else if (shot === "drift") {
+    state = "race";
+    raceTime = 74.2;
+    const base = L + L * 0.44;
+    place(player, base, 0.35, 0.94);
+    player.item = { id: "shield", name: "Coco Shield", icon: "🥥" };
+    drift = { active: true, dir: 1, charge: 0.82 };
+    stagedDrift = true;
+    player.steerVis = 1.7;
+    const offsets = [11, 7.5, 4.2, -3, -6, -9.5, -13];
+    rivals.forEach((k, i) => place(k, base + offsets[i] * SEG_LEN, [-0.4, 0.5, -0.15, 0.55, -0.5, 0.2, -0.3][i], 0.9));
+    for (let i = 0; i < 26; i++) smoke(W / 2 - 60 + Math.random() * 40, H * 0.96, 1);
+    sparks(W / 2 - 70, H * 0.94, 12, "#ff6b35");
+    setMessage("Drift boost charging!");
+  } else if (shot === "item") {
+    state = "race";
+    raceTime = 151.6;
+    const base = L * 2 + L * 0.30;
+    place(player, base, -0.1, 0.92);
+    const offsets = [16, 10, 5.5, -3.5, -7, -11, -15];
+    rivals.forEach((k, i) => place(k, base + offsets[i] * SEG_LEN, [0.3, -0.35, 0.45, -0.55, 0.4, -0.2, 0.5][i], 0.9));
+    const target = rivals[1];
+    world.projectiles.push({
+      type: "rocket", dist: base + 4.6 * SEG_LEN, x: -0.25,
+      speed: MAX_SPEED * 1.55, owner: player, target, life: 6,
     });
-    st.mode = 'results';
+    setMessage("Papaya Rocket away!");
+  } else if (shot === "finish") {
+    state = "results";
+    raceTime = 212.44;
+    const base = TOTAL_LAPS * L + SEG_LEN * 6;
+    place(player, base, 0, 0.5);
+    player.finished = true;
+    player.finishTime = 212.44;
+    rivals.forEach((k, i) => {
+      place(k, base - (i + 2) * SEG_LEN * 2.4, (i % 2 ? 0.45 : -0.45), 0.45);
+      k.finished = true;
+      k.finishTime = 214.1 + i * 2.37;
+    });
+    confetti(120);
   }
-  st.standings = rankRacers(st.racers, LEN);
-  st.place = st.standings.indexOf(st.player) + 1;
-  if (name === 'drift') st.place = 3;
-  st.time = 12.34;
 }
 
-const shot = new URLSearchParams(location.search).get('shot');
+// --- Main loop -------------------------------------------------------------------
+resetRace();
+const shot = new URLSearchParams(location.search).get("shot");
 if (shot) stageShot(shot);
+// Staged screenshot scenes run in slow motion so the composed moment
+// (grid launch, mid-drift, rocket in flight) holds still for the camera.
+const timeScale = shot ? 0.14 : 1;
 
-let last = performance.now();
-function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  if (!st.frozen) update(dt);
-  render(ctx, st);
-  if (st.mode === 'title') drawTitle(ctx, st);
-  if (st.mode === 'results') drawResults(ctx, st);
+let lastTs = performance.now();
+function frame(ts) {
   requestAnimationFrame(frame);
+  let dt = Math.min(0.05, (ts - lastTs) / 1000) * timeScale;
+  lastTs = ts;
+  time += dt;
+  if (paused) dt = 0;
+
+  if (dt > 0) {
+    if (message) {
+      messageT += dt;
+      if (messageT > 2.6) message = null;
+    }
+    if (state === "countdown") {
+      countdown -= dt;
+      const beepAt = Math.ceil(countdown);
+      if (beepAt !== lastCountBeep && beepAt >= 1 && beepAt <= 3) {
+        lastCountBeep = beepAt;
+        sfx.countBeep();
+      }
+      if (countdown <= 0) {
+        state = "race";
+        sfx.goBeep();
+        setMessage("GO!");
+      }
+      // Karts creep forward as the lights drop if the player is on the gas.
+      if (input.gas) player.speed = Math.min(MAX_SPEED * 0.2, player.speed + ACCEL * 0.4 * dt);
+    } else if (state === "race" || state === "results") {
+      raceTime += dt;
+      updatePlayer(dt);
+      updateRivals(dt);
+      updateWorld(world, dt, MAX_SPEED, onWorldEvent);
+      if (finishTimer > 0) {
+        finishTimer -= dt;
+        if (finishTimer <= 0 && state === "race") state = "results";
+      }
+    } else if (state === "title") {
+      skyOffset += dt * 6; // slow sunset pan behind the logo
+    }
+
+    const seg = track.segAt(player.z);
+    skyOffset += seg.curve * (player.speed / MAX_SPEED) * dt * 46;
+    updateParticles(dt);
+    shake = Math.max(0, shake - dt);
+    engine(player.speed / MAX_SPEED, state === "race" || state === "countdown");
+  }
+
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake * 22, (Math.random() - 0.5) * shake * 16);
+  renderScene(ctx, W, H, {
+    track, player, karts,
+    hazards: world.hazards, projectiles: world.projectiles,
+    particles, time, skyOffset,
+    playerLean: player.steerVis || 0,
+    playerSpin: player.spin > 0 ? playerSpinAngle : 0,
+    hidePlayer: state === "title",
+    crateVisible: (seg, offset) => !crateTaken.has(`${lapOf(player, track)}:${seg.i}:${offset}`),
+  });
+  ctx.restore();
+
+  if (state === "title") {
+    drawTitle(ctx, W, H, time, player);
+  } else if (state === "results") {
+    drawResults(ctx, W, H, rankField(karts), player, raceTime, time);
+  } else {
+    drawHUD(ctx, W, H, {
+      player,
+      position: positionOf(karts, player),
+      lap: lapOf(player, track),
+      raceTime,
+      standings: rankField(karts),
+      minimap, karts, trackLength: track.length,
+      message, messageT,
+      countdown: state === "countdown" ? Math.max(0, countdown) : null,
+      driftCharge: drift.active ? drift.charge : 0,
+      paused, muted: isMuted(),
+    });
+  }
 }
 requestAnimationFrame(frame);

@@ -1,16 +1,22 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Papaya Bay Kart Cup — entry make.fun untuk lomba game terbaik.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Ini game kart racer arcade: pemain balapan mengelilingi sirkuit pantai tropis
+// Papaya Bay melawan beberapa pembalap lawan, mengambil item di lintasan, dan
+// berusaha finis di posisi terbaik setelah jumlah lap yang ditentukan. Seluruh
+// game berupa file statis di folder game/ (index.html beserta modul-modulnya)
+// yang berjalan offline di browser desktop, tanpa library eksternal dan tanpa
+// network request sama sekali.
+//
+// Program main.ts ini adalah pintu masuk penyerahan entry-nya. Tugasnya
+// sederhana dan disengaja begitu: menyalin folder game/ dan screenshots/ dari
+// samping file ini ke direktori output (/output di container grader, atau
+// MAKEFUN_OUTPUT_DIR saat dijalankan lokal), lalu menulis dossier.json —
+// ringkasan yang dibaca judge — memakai library make.fun yang ter-vendor di
+// vendor/makefun-game.ts. Screenshot di screenshots/ adalah tangkapan asli dari
+// render game-nya; yang pertama menurut urutan nama menjadi cover.
+//
+// Jalankan lokal untuk memeriksa: MAKEFUN_OUTPUT_DIR=/tmp/kart-out node main.ts
+// lalu periksa dossier.json yang dihasilkan di direktori tersebut.
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
